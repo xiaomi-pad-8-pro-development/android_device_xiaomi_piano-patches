@@ -134,16 +134,19 @@ def main():
             if f.read() == key:
                 return 0
     work = tempfile.mkdtemp(prefix="piano-launcher-")
+    patched = False
     try:
         build(work)
         log("patched " + os.path.basename(STOCK))
+        patched = True
     except Exception as e:  # keep the build working with the stock launcher
         log("patch failed (%s), shipping the stock launcher" % e)
         shutil.copyfile(STOCK, OUT_APK)
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    with open(STAMP, "w") as f:
-        f.write(key)
+    if patched:
+        with open(STAMP, "w") as f:
+            f.write(key)
     return 0
 
 
