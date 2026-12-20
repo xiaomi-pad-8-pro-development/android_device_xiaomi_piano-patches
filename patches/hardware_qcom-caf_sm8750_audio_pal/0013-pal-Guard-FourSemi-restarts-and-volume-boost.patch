@@ -1,0 +1,328 @@
+From a2633a82b7f9f706d312a2007827e8a7e8b439fa Mon Sep 17 00:00:00 2001
+From: MUHAMMAD ALIF DANIEL BIN MOHD HAIRUL HEZZELIN
+ <alifdaniel.personalspace@gmail.com>
+Date: Mon, 21 Dec 2026 00:03:40 +0800
+Subject: [PATCH] pal: isolate FourSemi graph state and pin streams during DSP
+ access
+
+Discard stale calibration and config replies after stop/start. Retry a failed first report, and still send one reading when the other sensor cannot be read. Protect stream lifetime using the PAL stream counter. Validate the boost payload, align its buffers and publish the cached gain atomically.
+---
+ device/inc/FourSemiMonitor.h             |  5 +-
+ device/src/FourSemiMonitor.cpp           | 84 +++++++++++++++++++++-----------
+ resource_manager/inc/ResourceManager.h   |  3 +-
+ resource_manager/src/ResourceManager.cpp |  7 +--
+ stream/src/StreamCompress.cpp            |  2 +-
+ stream/src/StreamPCM.cpp                 |  2 +-
+ 6 files changed, 67 insertions(+), 36 deletions(-)
+
+diff --git a/device/inc/FourSemiMonitor.h b/device/inc/FourSemiMonitor.h
+index 4fbe9da..49b7f36 100644
+--- a/device/inc/FourSemiMonitor.h
++++ b/device/inc/FourSemiMonitor.h
+@@ -51,8 +51,8 @@ private:
+ 
+     void threadLoop();
+     bool sendCalibration();
+-    bool queryConfig();
+-    void report(bool force);
++    bool queryConfig(BsgConfig& config);
++    bool report(const BsgConfig& config, bool force);
+     int intervalMs() const;
+ 
+     static int transfer(uint32_t paramId, void *data, uint32_t size, bool get);
+@@ -61,6 +61,7 @@ private:
+     std::mutex mLock;
+     std::condition_variable mCond;
+     std::thread mThread;
++    uint64_t mGeneration = 0;
+     bool mRunning = false;
+     bool mExit = false;
+     bool mDisabled = false;
+diff --git a/device/src/FourSemiMonitor.cpp b/device/src/FourSemiMonitor.cpp
+index 79db9f5..3265060 100644
+--- a/device/src/FourSemiMonitor.cpp
++++ b/device/src/FourSemiMonitor.cpp
+@@ -97,6 +97,7 @@ void FourSemiMonitor::start()
+ 
+     if (mRunning)
+         return;
++    ++mGeneration;
+     mRunning = true;
+     mDisabled = false;
+     /* The graph is new, so the module lost its calibration. */
+@@ -135,24 +136,31 @@ void FourSemiMonitor::threadLoop()
+     pthread_setname_np(pthread_self(), "FSMonitor");
+ 
+     std::unique_lock<std::mutex> lock(mLock);
++    bool firstReport = true;
+     while (!mExit) {
+         if (!mRunning || mDisabled) {
+             mCond.wait(lock);
+             continue;
+         }
+ 
++        // DSP calls must run without mLock. A stop/start pair can complete
++        // during any of them, even if mRunning is true again on return.
++        const uint64_t generation = mGeneration;
++        auto stale = [&] { return mExit || !mRunning || mGeneration != generation; };
+         if (!mCalibrated) {
+             lock.unlock();
+             bool ok = sendCalibration();
+             lock.lock();
++            if (stale()) continue;
+             mCalibrated = ok;
+         }
+ 
+-        bool force = false;
+         if (!mConfig.ven && !mConfig.ten) {
++            BsgConfig config = {};
+             lock.unlock();
+-            bool ok = queryConfig();
++            bool ok = queryConfig(config);
+             lock.lock();
++            if (stale()) continue;
+             if (!ok) {
+                 if (++mQueryFailures >= MAX_QUERY_FAILURES) {
+                     PAL_INFO(LOG_TAG, "BSG disabled (queried %d times), stopping",
+@@ -161,17 +169,21 @@ void FourSemiMonitor::threadLoop()
+                     continue;
+                 }
+             } else {
+-                force = true;
++                mConfig = config;
++                firstReport = true;
+             }
+         }
+ 
+         if (mConfig.ven || mConfig.ten) {
++            const BsgConfig config = mConfig;
+             lock.unlock();
+-            report(force);
++            bool sent = report(config, firstReport);
+             lock.lock();
++            if (stale()) continue;
++            if (sent) firstReport = false;
+         }
+ 
+-        mCond.wait_for(lock, std::chrono::milliseconds(intervalMs()));
++        mCond.wait_for(lock, std::chrono::milliseconds(intervalMs()), stale);
+     }
+ }
+ 
+@@ -209,10 +221,8 @@ bool FourSemiMonitor::sendCalibration()
+     return !transfer(PARAM_ID_FSM_RE25, &param, sizeof(param), false);
+ }
+ 
+-bool FourSemiMonitor::queryConfig()
++bool FourSemiMonitor::queryConfig(BsgConfig& config)
+ {
+-    BsgConfig config = {};
+-
+     if (transfer(PARAM_ID_FSM_BSG_CONFIG, &config, sizeof(config), true))
+         return false;
+ 
+@@ -220,22 +230,14 @@ bool FourSemiMonitor::queryConfig()
+              config.vmode, config.ven, config.vinterval, config.vstep,
+              config.tmode, config.ten, config.tinterval, config.tstep);
+ 
+-    std::lock_guard<std::mutex> lock(mLock);
+-    mConfig = config;
+     return config.ven || config.ten;
+ }
+ 
+-void FourSemiMonitor::report(bool force)
++bool FourSemiMonitor::report(const BsgConfig& config, bool force)
+ {
+-    BsgConfig config;
+     BsgInfo info = {};
+     bool changed = force;
+ 
+-    {
+-        std::lock_guard<std::mutex> lock(mLock);
+-        config = mConfig;
+-    }
+-
+     if (config.ven) {
+         const char *path = nullptr;
+ 
+@@ -248,7 +250,7 @@ void FourSemiMonitor::report(bool force)
+ 
+         if (path && readSysfsInt(path, &info.voltage)) {
+             info.vmode = config.vmode;
+-            if (std::abs(info.voltage - mLastVoltage) >= (int64_t)config.vstep)
++            if (std::abs(static_cast<int64_t>(info.voltage) - mLastVoltage) >= (int64_t)config.vstep)
+                 changed = true;
+         }
+     }
+@@ -257,21 +259,26 @@ void FourSemiMonitor::report(bool force)
+         if (readSysfsInt(BATTERY_TEMP, &info.temp)) {
+             info.tmode = BSG_TMODE_TEMP;
+             /* The DSP step is in degrees, the battery reports tenths. */
+-            if (std::abs(info.temp - mLastTemp) >= (int64_t)config.tstep * 10)
++            if (std::abs(static_cast<int64_t>(info.temp) - mLastTemp) >= (int64_t)config.tstep * 10)
+                 changed = true;
+         }
+     }
+ 
+-    if (!changed)
+-        return;
++    // A zero mode marks a reading as absent, so one unreadable sensor does not
++    // hold back the other. The first report repeats until both were sent.
++    if (!changed || (!info.vmode && !info.tmode))
++        return false;
+ 
+     if (transfer(PARAM_ID_FSM_BSG_INFO, &info, sizeof(info), false))
+-        return;
++        return false;
+ 
+-    mLastVoltage = info.voltage;
+-    mLastTemp = info.temp;
++    if (info.vmode)
++        mLastVoltage = info.voltage;
++    if (info.tmode)
++        mLastTemp = info.temp;
+     PAL_DBG(LOG_TAG, "Sent battery info: V %d (mode %u), T %d", info.voltage, info.vmode,
+             info.temp);
++    return (!config.ven || info.vmode) && (!config.ten || info.tmode);
+ }
+ 
+ bool FourSemiMonitor::readSysfsInt(const char *path, int32_t *value)
+@@ -320,16 +327,26 @@ int FourSemiMonitor::transfer(uint32_t paramId, void *data, uint32_t size, bool
+     payloadSize = PAL_ALIGN_8BYTE(sizeof(struct apm_module_param_data_t) + size);
+     std::vector<uint8_t> payload(payloadSize, 0);
+     auto *header = reinterpret_cast<struct apm_module_param_data_t *>(payload.data());
+-    header->param_id = paramId;
+-    header->param_size = payloadSize - sizeof(struct apm_module_param_data_t);
+-    memcpy(payload.data() + sizeof(*header), data, size);
+-
+     for (Stream *stream : streams) {
+         Session *session = nullptr;
+         struct mixer_ctl *ctl;
+         uint32_t miid = 0;
+         int pcm = 0;
+ 
++        // Match Pal.cpp: the list snapshot does not own the stream. Pin
++        // it across the mixer operation, including all error exits.
++        rm->lockActiveStream();
++        bool pinned = rm->isActiveStream(reinterpret_cast<pal_stream_handle_t *>(stream)) &&
++                      rm->increaseStreamUserCounter(stream) == 0;
++        rm->unlockActiveStream();
++        if (!pinned)
++            continue;
++        auto release = [&rm](Stream *s) {
++            rm->lockActiveStream();
++            rm->decreaseStreamUserCounter(s);
++            rm->unlockActiveStream();
++        };
++        std::unique_ptr<Stream, decltype(release)> pin(stream, release);
+         if (stream->getAssociatedSession(&session) || !session)
+             continue;
+         if (session->getMIID(backEnd.c_str(), FOURSEMI_MODULE_TAG, &miid) || !miid)
+@@ -338,10 +355,21 @@ int FourSemiMonitor::transfer(uint32_t paramId, void *data, uint32_t size, bool
+         if (!ctl)
+             continue;
+ 
++        // A failed get may have overwritten the request. Rebuild it for each stream.
++        memset(payload.data(), 0, payloadSize);
+         header->module_instance_id = miid;
++        header->param_id = paramId;
++        header->param_size = payloadSize - sizeof(*header);
++        memcpy(payload.data() + sizeof(*header), data, size);
+         status = mixer_ctl_set_array(ctl, payload.data(), payloadSize);
+         if (!status && get)
+             status = mixer_ctl_get_array(ctl, payload.data(), payloadSize);
++        if (!status && get &&
++            (header->error_code || header->module_instance_id != miid ||
++             header->param_id != paramId || header->param_size < size ||
++             header->param_size > payloadSize - sizeof(*header))) {
++            status = -EIO;
++        }
+         if (status) {
+             PAL_ERR(LOG_TAG, "%s param 0x%x on pcm %d failed: %d", get ? "Get" : "Set",
+                     paramId, pcm, status);
+diff --git a/resource_manager/inc/ResourceManager.h b/resource_manager/inc/ResourceManager.h
+index 107fd75..3f9ac01 100644
+--- a/resource_manager/inc/ResourceManager.h
++++ b/resource_manager/inc/ResourceManager.h
+@@ -39,6 +39,7 @@
+ #include <memory>
+ #include <iostream>
+ #include <thread>
++#include <atomic>
+ #include <mutex>
+ #include <string>
+ #ifdef FEATURE_IPQ_OPENWRT
+@@ -1149,7 +1150,7 @@ public:
+     void RegisterSTCaptureHandle(pal_param_st_capture_info_t stCaptureInfo, bool start);
+     static void setProxyRecordActive(bool isActive);
+     void reconfigureScoStreams();
+-    static uint16_t mMediaVolBoostLvl;
++    static std::atomic<uint16_t> mMediaVolBoostLvl;
+     static uint16_t getMediaVolBoostLvl() { return mMediaVolBoostLvl; }
+     int handleMediaVolumeBoostStateChange(uint32_t param_id, void *param_payload);
+ };
+diff --git a/resource_manager/src/ResourceManager.cpp b/resource_manager/src/ResourceManager.cpp
+index 686e42c..2b3c62f 100644
+--- a/resource_manager/src/ResourceManager.cpp
++++ b/resource_manager/src/ResourceManager.cpp
+@@ -43,6 +43,7 @@
+ #include <iostream>
+ #include <fstream>
+ #include <sys/ioctl.h>
++#include <cstddef>
+ #include "ResourceManager.h"
+ #include "FourSemiMonitor.h"
+ #include "Session.h"
+@@ -555,7 +556,7 @@ bool ResourceManager::isSpeakerProtectionEnabled = false;
+ bool ResourceManager::isHandsetProtectionEnabled = false;
+ bool ResourceManager::isHapticsProtectionEnabled = false;
+ bool ResourceManager::isChargeConcurrencyEnabled = false;
+-uint16_t ResourceManager::mMediaVolBoostLvl = 0;
++std::atomic<uint16_t> ResourceManager::mMediaVolBoostLvl{0};
+ int ResourceManager::cpsMode = 0;
+ bool ResourceManager::isVbatEnabled = false;
+ static int max_nt_sessions;
+@@ -12464,7 +12465,7 @@ int ResourceManager::setParameter(uint32_t param_id, void *param_payload,
+         {
+             struct pal_param_media_vol_boost *boost =
+                 (struct pal_param_media_vol_boost *)param_payload;
+-            if (!boost) {
++            if (!boost || payload_size < offsetof(pal_param_media_vol_boost, gain) + sizeof(boost->gain)) {
+                 status = -EINVAL;
+                 break;
+             }
+@@ -12502,7 +12503,7 @@ int ResourceManager::handleMediaVolumeBoostStateChange(uint32_t param_id, void *
+     std::vector<Stream*> activeStreams;
+     getActiveStream_l(activeStreams, spkDev);
+ 
+-    uint8_t buf[sizeof(pal_param_payload) + sizeof(uint16_t)] = {};
++    alignas(pal_param_payload) uint8_t buf[sizeof(pal_param_payload) + sizeof(uint16_t)] = {};
+     pal_param_payload *pl = reinterpret_cast<pal_param_payload *>(buf);
+     pl->payload_size = sizeof(uint16_t);
+     memcpy(pl->payload, &boost->gain, sizeof(uint16_t));
+diff --git a/stream/src/StreamCompress.cpp b/stream/src/StreamCompress.cpp
+index d42366f..79af115 100644
+--- a/stream/src/StreamCompress.cpp
++++ b/stream/src/StreamCompress.cpp
+@@ -613,7 +613,7 @@ int32_t StreamCompress::start()
+                     struct pal_device dAttr = {};
+                     if (dev && dev->getDeviceAttributes(&dAttr) == 0 &&
+                         dAttr.id == PAL_DEVICE_OUT_SPEAKER) {
+-                        uint8_t buf[sizeof(pal_param_payload) + sizeof(uint16_t)] = {};
++                        alignas(pal_param_payload) uint8_t buf[sizeof(pal_param_payload) + sizeof(uint16_t)] = {};
+                         pal_param_payload *pl = reinterpret_cast<pal_param_payload *>(buf);
+                         uint16_t gain = ResourceManager::getMediaVolBoostLvl();
+                         pl->payload_size = sizeof(uint16_t);
+diff --git a/stream/src/StreamPCM.cpp b/stream/src/StreamPCM.cpp
+index 700b30b..addff5c 100644
+--- a/stream/src/StreamPCM.cpp
++++ b/stream/src/StreamPCM.cpp
+@@ -715,7 +715,7 @@ int32_t StreamPCM::start()
+                 struct pal_device dAttr = {};
+                 if (dev && dev->getDeviceAttributes(&dAttr) == 0 &&
+                     dAttr.id == PAL_DEVICE_OUT_SPEAKER) {
+-                    uint8_t buf[sizeof(pal_param_payload) + sizeof(uint16_t)] = {};
++                    alignas(pal_param_payload) uint8_t buf[sizeof(pal_param_payload) + sizeof(uint16_t)] = {};
+                     pal_param_payload *pl = reinterpret_cast<pal_param_payload *>(buf);
+                     uint16_t gain = ResourceManager::getMediaVolBoostLvl();
+                     pl->payload_size = sizeof(uint16_t);
