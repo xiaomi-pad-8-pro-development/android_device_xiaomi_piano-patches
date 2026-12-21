@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alif <alifdaniel.personalspace@gmail.com>
+Date: Mon, 21 Dec 2026 19:00:00 +0800
+Subject: [PATCH] pal: Boost the same stream types as stock Global
+
+Global OS4.0.1.0 libar-pal keeps the SuperVolume level per boost stream
+type: key 0 for deep buffer, compressed, PCM offload and spatial audio,
+key 1 for low latency (StreamPCM::start/stop, StreamCompress::start).
+Ours boosted deep buffer, low latency, compressed and generic with one
+level, so PCM offload and spatial audio playback got no boost, generic
+streams did, and low latency sounds followed the media level. Keep two
+levels and pick the streams the way stock does.
+
+Signed-off-by: Alif <alifdaniel.personalspace@gmail.com>
+---
+
+diff --git a/resource_manager/inc/ResourceManager.h b/resource_manager/inc/ResourceManager.h
+index 3f9ac01..3f557cf 100644
+--- a/resource_manager/inc/ResourceManager.h
++++ b/resource_manager/inc/ResourceManager.h
+@@ -1150,8 +1150,12 @@ public:
+     void RegisterSTCaptureHandle(pal_param_st_capture_info_t stCaptureInfo, bool start);
+     static void setProxyRecordActive(bool isActive);
+     void reconfigureScoStreams();
+-    static std::atomic<uint16_t> mMediaVolBoostLvl;
+-    static uint16_t getMediaVolBoostLvl() { return mMediaVolBoostLvl; }
++    // Like stock Global: one level for media streams (key 0), one for low latency (key 1).
++    static std::atomic<uint16_t> mMediaVolBoostLvl[2];
++    static int mediaVolBoostKey(pal_stream_type_t type);
++    static uint16_t getMediaVolBoostLvl(int key) {
++        return (key == 0 || key == 1) ? mMediaVolBoostLvl[key].load() : 0;
++    }
+     int handleMediaVolumeBoostStateChange(uint32_t param_id, void *param_payload);
+ };
+ 
+diff --git a/resource_manager/src/ResourceManager.cpp b/resource_manager/src/ResourceManager.cpp
+index 2b3c62f..ea9a3fe 100644
+--- a/resource_manager/src/ResourceManager.cpp
++++ b/resource_manager/src/ResourceManager.cpp
+@@ -556,7 +556,7 @@ bool ResourceManager::isSpeakerProtectionEnabled = false;
+ bool ResourceManager::isHandsetProtectionEnabled = false;
+ bool ResourceManager::isHapticsProtectionEnabled = false;
+ bool ResourceManager::isChargeConcurrencyEnabled = false;
+-std::atomic<uint16_t> ResourceManager::mMediaVolBoostLvl{0};
++std::atomic<uint16_t> ResourceManager::mMediaVolBoostLvl[2];
+ int ResourceManager::cpsMode = 0;
+ bool ResourceManager::isVbatEnabled = false;
+ static int max_nt_sessions;
+@@ -12469,7 +12469,7 @@ int ResourceManager::setParameter(uint32_t param_id, void *param_payload,
+                 status = -EINVAL;
+                 break;
+             }
+-            mMediaVolBoostLvl = boost->gain;
++            mMediaVolBoostLvl[boost->stream_type == 1 ? 1 : 0] = boost->gain;
+             mResourceManagerMutex.unlock();
+             mActiveStreamMutex.lock();
+             status = handleMediaVolumeBoostStateChange(param_id, param_payload);
+@@ -12489,6 +12489,23 @@ exit_no_unlock:
+     return status;
+ }
+ 
++// Stock Global libar-pal boosts deep buffer, compressed, PCM offload and spatial
++// audio as media, and low latency on its own level.
++int ResourceManager::mediaVolBoostKey(pal_stream_type_t type)
++{
++    switch (type) {
++    case PAL_STREAM_DEEP_BUFFER:
++    case PAL_STREAM_COMPRESSED:
++    case PAL_STREAM_PCM_OFFLOAD:
++    case PAL_STREAM_SPATIAL_AUDIO:
++        return 0;
++    case PAL_STREAM_LOW_LATENCY:
++        return 1;
++    default:
++        return -1;
++    }
++}
++
+ int ResourceManager::handleMediaVolumeBoostStateChange(uint32_t param_id, void *param_payload)
+ {
+     struct pal_param_media_vol_boost *boost =
+@@ -12514,10 +12531,7 @@ int ResourceManager::handleMediaVolumeBoostStateChange(uint32_t param_id, void *
+         struct pal_stream_attributes sAttr = {};
+         if (s->getStreamAttributes(&sAttr) != 0) continue;
+         if (sAttr.direction != PAL_AUDIO_OUTPUT) continue;
+-        if (sAttr.type != PAL_STREAM_DEEP_BUFFER &&
+-            sAttr.type != PAL_STREAM_LOW_LATENCY &&
+-            sAttr.type != PAL_STREAM_COMPRESSED &&
+-            sAttr.type != PAL_STREAM_GENERIC)
++        if (mediaVolBoostKey(sAttr.type) != (boost->stream_type == 1 ? 1 : 0))
+             continue;
+         int rc = s->setParameters(param_id, pl);
+         if (rc) status = rc;
+diff --git a/stream/src/StreamCompress.cpp b/stream/src/StreamCompress.cpp
+index 79af115..19eaed4 100644
+--- a/stream/src/StreamCompress.cpp
++++ b/stream/src/StreamCompress.cpp
+@@ -608,14 +608,14 @@ int32_t StreamCompress::start()
+             }
+             rm->unlockActiveStream();
+             currentState = STREAM_STARTED;
+-            if (session && ResourceManager::getMediaVolBoostLvl() != 0) {
++            if (session && ResourceManager::getMediaVolBoostLvl(0) != 0) {
+                 for (const auto &dev : mDevices) {
+                     struct pal_device dAttr = {};
+                     if (dev && dev->getDeviceAttributes(&dAttr) == 0 &&
+                         dAttr.id == PAL_DEVICE_OUT_SPEAKER) {
+                         alignas(pal_param_payload) uint8_t buf[sizeof(pal_param_payload) + sizeof(uint16_t)] = {};
+                         pal_param_payload *pl = reinterpret_cast<pal_param_payload *>(buf);
+-                        uint16_t gain = ResourceManager::getMediaVolBoostLvl();
++                        uint16_t gain = ResourceManager::getMediaVolBoostLvl(0);
+                         pl->payload_size = sizeof(uint16_t);
+                         memcpy(pl->payload, &gain, sizeof(uint16_t));
+                         session->setParameters(this, TAG_MEDIA_VOLUME_BOOST,
+diff --git a/stream/src/StreamPCM.cpp b/stream/src/StreamPCM.cpp
+index addff5c..81db6b5 100644
+--- a/stream/src/StreamPCM.cpp
++++ b/stream/src/StreamPCM.cpp
+@@ -710,14 +710,16 @@ int32_t StreamPCM::start()
+         rm->unlockActiveStream();
+         rm->checkAndSetDutyCycleParam();
+         if (session && mStreamAttr->direction == PAL_AUDIO_OUTPUT &&
+-            ResourceManager::getMediaVolBoostLvl() != 0) {
++            ResourceManager::getMediaVolBoostLvl(
++                    ResourceManager::mediaVolBoostKey(mStreamAttr->type)) != 0) {
+             for (const auto &dev : mDevices) {
+                 struct pal_device dAttr = {};
+                 if (dev && dev->getDeviceAttributes(&dAttr) == 0 &&
+                     dAttr.id == PAL_DEVICE_OUT_SPEAKER) {
+                     alignas(pal_param_payload) uint8_t buf[sizeof(pal_param_payload) + sizeof(uint16_t)] = {};
+                     pal_param_payload *pl = reinterpret_cast<pal_param_payload *>(buf);
+-                    uint16_t gain = ResourceManager::getMediaVolBoostLvl();
++                    uint16_t gain = ResourceManager::getMediaVolBoostLvl(
++                            ResourceManager::mediaVolBoostKey(mStreamAttr->type));
+                     pl->payload_size = sizeof(uint16_t);
+                     memcpy(pl->payload, &gain, sizeof(uint16_t));
+                     session->setParameters(this, TAG_MEDIA_VOLUME_BOOST,
+-- 
+2.43.0
