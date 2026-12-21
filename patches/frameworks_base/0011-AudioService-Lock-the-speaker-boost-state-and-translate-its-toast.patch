@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alif <alifdaniel.personalspace@gmail.com>
+Date: Mon, 21 Dec 2026 18:10:00 +0800
+Subject: [PATCH] AudioService: Lock the speaker boost state and translate its toast
+
+Volume keys, volume changes and audioserver restarts run on different
+threads and all change the SuperVolume flag. Guard the flag and the
+matching HAL call with one lock. Move the warning toast text into a
+framework string so it can be translated.
+
+Signed-off-by: Alif <alifdaniel.personalspace@gmail.com>
+---
+
+diff --git a/core/res/res/values/strings.xml b/core/res/res/values/strings.xml
+index 0035a72..68220c7 100644
+--- a/core/res/res/values/strings.xml
++++ b/core/res/res/values/strings.xml
+@@ -7322,4 +7322,7 @@
+     <string name="do_not_disturb_sync_notification_title">Do not disturb</string>
+     <!-- Notification content for Do not disturb sync [CHAR LIMIT=NONE] -->
+     <string name="do_not_disturb_sync_notification_content">Synced from your nearby device</string>
++
++    <!-- Toast when Volume Up past max turns on the 200% speaker boost [CHAR LIMIT=NONE] -->
++    <string name="piano_speaker_boost_warning">Speaker volume boosted to 200%. Prolonged use may increase heat or affect sound quality.</string>
+ </resources>
+diff --git a/core/res/res/values/symbols.xml b/core/res/res/values/symbols.xml
+index b06b74b..e72a6a6 100644
+--- a/core/res/res/values/symbols.xml
++++ b/core/res/res/values/symbols.xml
+@@ -6633,4 +6633,5 @@
+   <!-- Disable the Video Capability over IWLAN when Wi-Fi Calling is turned off  -->
+   <java-symbol type="bool" name="config_disable_video_capability_when_wfc_off" />
+     <java-symbol type="bool" name="config_allowHbmWithoutTimeLimit" />
++    <java-symbol type="string" name="piano_speaker_boost_warning" />
+ </resources>
+diff --git a/services/core/java/com/android/server/audio/AudioService.java b/services/core/java/com/android/server/audio/AudioService.java
+index 00a8a9e..d80d1aa 100644
+--- a/services/core/java/com/android/server/audio/AudioService.java
++++ b/services/core/java/com/android/server/audio/AudioService.java
+@@ -1382,7 +1382,9 @@ public class AudioService extends IAudioService.Stub
+     private static final String SETTING_SPEAKER_BOOST = "piano_speaker_boost";
+     private static final boolean SPEAKER_SUPER_VOLUME_SUPPORTED =
+             SystemProperties.getInt("ro.vendor.audio.volume_super_index_add", -1) > 0;
+-    private boolean mSpeakerSuperVolumeOn = false;
++    // Key presses, volume changes and audioserver restarts come on different threads.
++    private final Object mSpeakerSuperVolumeLock = new Object();
++    private volatile boolean mSpeakerSuperVolumeOn = false;
+ 
+     private final LoudnessCodecHelper mLoudnessCodecHelper;
+ 
+@@ -2343,9 +2345,11 @@ public class AudioService extends IAudioService.Stub
+         }
+         Log.i(TAG, "Audioserver started.");
+         // A new audio HAL starts without the SuperVolume boost.
+-        if (mSpeakerSuperVolumeOn) {
+-            mSpeakerSuperVolumeOn = false;
+-            Settings.Global.putInt(mContentResolver, SETTING_SPEAKER_BOOST, 0);
++        synchronized (mSpeakerSuperVolumeLock) {
++            if (mSpeakerSuperVolumeOn) {
++                mSpeakerSuperVolumeOn = false;
++                Settings.Global.putInt(mContentResolver, SETTING_SPEAKER_BOOST, 0);
++            }
+         }
+         sLifecycleLogger.enqueue(new EventLogger.StringEvent(
+                 "onAudioServerDied() audioserver started"));
+@@ -6404,6 +6408,14 @@ public class AudioService extends IAudioService.Stub
+ 
+     private boolean handleSpeakerSuperVolumeAdjust(int streamTypeAlias, int direction,
+             int deviceType, int oldIndex, int maxIndex) {
++        synchronized (mSpeakerSuperVolumeLock) {
++            return handleSpeakerSuperVolumeAdjustLocked(streamTypeAlias, direction, deviceType,
++                    oldIndex, maxIndex);
++        }
++    }
++
++    private boolean handleSpeakerSuperVolumeAdjustLocked(int streamTypeAlias, int direction,
++            int deviceType, int oldIndex, int maxIndex) {
+         if (!SPEAKER_SUPER_VOLUME_SUPPORTED || streamTypeAlias != AudioSystem.STREAM_MUSIC) {
+             return false;
+         }
+@@ -6419,7 +6431,8 @@ public class AudioService extends IAudioService.Stub
+                 if (mAudioHandler != null) {
+                     mAudioHandler.post(() -> Toast.makeText(
+                             mContext,
+-                            "Speaker volume boosted to 200%. Prolonged use may increase heat or affect sound quality.",
++                            mContext.getString(
++                                    com.android.internal.R.string.piano_speaker_boost_warning),
+                             Toast.LENGTH_SHORT).show());
+                 }
+             }
+@@ -6433,6 +6446,12 @@ public class AudioService extends IAudioService.Stub
+     }
+ 
+     private void setSpeakerSuperVolume(boolean enable, int maxIndex) {
++        synchronized (mSpeakerSuperVolumeLock) {
++            setSpeakerSuperVolumeLocked(enable, maxIndex);
++        }
++    }
++
++    private void setSpeakerSuperVolumeLocked(boolean enable, int maxIndex) {
+         mSpeakerSuperVolumeOn = enable;
+         final int maxSteps = Math.max(1, maxIndex / 10);
+         final String params = enable
+-- 
+2.43.0
