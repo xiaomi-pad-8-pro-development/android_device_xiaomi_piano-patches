@@ -1,0 +1,167 @@
+Subject: [PATCH] pal: Use Global speaker presets for media boost
+
+The Global graph rejects gain tag 0x0c000032 with -EINVAL. Send the
+stock module preset on changes and speaker playback starts instead.
+
+diff --git a/inc/PalDefs.h b/inc/PalDefs.h
+index 0ed30ee..ace4f98 100644
+--- a/inc/PalDefs.h
++++ b/inc/PalDefs.h
+@@ -1094,7 +1094,6 @@ typedef enum {
+     PAL_PARAM_ID_MEDIA_VOLUME_BOOST = 0xFF000030,
+ } pal_param_id_type_t;
+ 
+-#define TAG_MEDIA_VOLUME_BOOST 0x0C000032
+ 
+ struct pal_param_media_vol_boost {
+     uint32_t stream_type;
+diff --git a/stream/src/PianoSpeakerBoost.h b/stream/src/PianoSpeakerBoost.h
+new file mode 100644
+index 0000000..2c991f7
+--- /dev/null
++++ b/stream/src/PianoSpeakerBoost.h
+@@ -0,0 +1,49 @@
++#pragma once
++
++#include "Session.h"
++#include <cstring>
++
++// Global OS4.0.1.0 uses a module tag and a single key of the same ID.
++// The HAL sends level codes, not linear gain. Keep camera volume separate.
++static inline int pianoSpeakerPreset(Session *session, Stream *stream, int key,
++                                     uint16_t level)
++{
++    constexpr uint32_t tag = 0x0c000046;
++    if (!session || !stream || (key != 0 && key != 1))
++        return -EINVAL;
++    uint32_t preset;
++    switch (level) {
++    case 0:  preset = key ? 4 : 2; break;
++    case 16: preset = key ? 5 : 3; break;
++    case 17: preset = key ? 9 : 7; break;
++    default: return -EINVAL;
++    }
++
++    // The effect header is 12 bytes, but the following vector contains size_t.
++    constexpr size_t alignment = alignof(pal_key_vector_t);
++    constexpr size_t pad = (alignment - sizeof(effect_pal_payload_t) % alignment) % alignment;
++    constexpr size_t bytes = sizeof(pal_key_vector_t) + sizeof(pal_key_value_pair_t);
++    alignas(pal_key_vector_t) uint8_t buf[pad + sizeof(effect_pal_payload_t) + bytes] = {};
++    auto *effect = reinterpret_cast<effect_pal_payload_t *>(buf + pad);
++    effect->isTKV = PARAM_TKV;
++    effect->tag = tag;
++    effect->payloadSize = bytes;
++    auto *vec = reinterpret_cast<pal_key_vector_t *>(effect->payload);
++    vec->num_tkvs = 1;
++    vec->kvp[0] = {tag, preset};
++    int rc = session->setTKV(stream, MODULE, effect);
++    PAL_INFO(LOG_TAG, "Piano boost key=%d level=%u preset=%u status=%d",
++             key, static_cast<unsigned>(level), preset, rc);
++    return rc;
++}
++
++static inline int pianoSpeakerUpdate(Session *session, Stream *stream, int key,
++                                    const void *payload)
++{
++    auto *param = static_cast<const pal_param_payload *>(payload);
++    uint16_t level;
++    if (!param || param->payload_size < sizeof(level))
++        return -EINVAL;
++    std::memcpy(&level, param->payload, sizeof(level));
++    return pianoSpeakerPreset(session, stream, key, level);
++}
+diff --git a/stream/src/StreamCompress.cpp b/stream/src/StreamCompress.cpp
+index 19eaed4..fed4d91 100644
+--- a/stream/src/StreamCompress.cpp
++++ b/stream/src/StreamCompress.cpp
+@@ -35,6 +35,7 @@
+ #define LOG_TAG "PAL: StreamCompress"
+ #include "StreamCompress.h"
+ #include "Session.h"
++#include "PianoSpeakerBoost.h"
+ #include "SessionAlsaPcm.h"
+ #include "SessionAlsaCompress.h"
+ #include "ResourceManager.h"
+@@ -613,13 +614,9 @@ int32_t StreamCompress::start()
+                     struct pal_device dAttr = {};
+                     if (dev && dev->getDeviceAttributes(&dAttr) == 0 &&
+                         dAttr.id == PAL_DEVICE_OUT_SPEAKER) {
+-                        alignas(pal_param_payload) uint8_t buf[sizeof(pal_param_payload) + sizeof(uint16_t)] = {};
+-                        pal_param_payload *pl = reinterpret_cast<pal_param_payload *>(buf);
+-                        uint16_t gain = ResourceManager::getMediaVolBoostLvl(0);
+-                        pl->payload_size = sizeof(uint16_t);
+-                        memcpy(pl->payload, &gain, sizeof(uint16_t));
+-                        session->setParameters(this, TAG_MEDIA_VOLUME_BOOST,
+-                                               PAL_PARAM_ID_CAMERA_VOLUME, pl);
++                        const int key = 0;
++                        pianoSpeakerPreset(session, this, key,
++                                           ResourceManager::getMediaVolBoostLvl(key));
+                         break;
+                     }
+                 }
+@@ -840,13 +837,11 @@ int32_t StreamCompress::setParameters(uint32_t param_id, void *payload)
+     }
+     switch (param_id) {
+         case PAL_PARAM_ID_MEDIA_VOLUME_BOOST:
+-        {
+-            if (session) {
+-                status = session->setParameters(this, TAG_MEDIA_VOLUME_BOOST,
+-                                                PAL_PARAM_ID_CAMERA_VOLUME, payload);
+-            }
+-        }
+-        break;
++            status = pianoSpeakerUpdate(session, this,
++                    0, payload);
++            if (status)
++                PAL_ERR(LOG_TAG, "Speaker preset failed with %d", status);
++            break;
+         case PAL_PARAM_ID_DEVICE_ROTATION:
+         {
+             // Call Session for Setting the parameter.
+diff --git a/stream/src/StreamPCM.cpp b/stream/src/StreamPCM.cpp
+index 81db6b5..41ec867 100644
+--- a/stream/src/StreamPCM.cpp
++++ b/stream/src/StreamPCM.cpp
+@@ -36,6 +36,7 @@
+ 
+ #include "StreamPCM.h"
+ #include "Session.h"
++#include "PianoSpeakerBoost.h"
+ #include "kvh2xml.h"
+ #include "SessionAlsaPcm.h"
+ #include "ResourceManager.h"
+@@ -716,14 +717,9 @@ int32_t StreamPCM::start()
+                 struct pal_device dAttr = {};
+                 if (dev && dev->getDeviceAttributes(&dAttr) == 0 &&
+                     dAttr.id == PAL_DEVICE_OUT_SPEAKER) {
+-                    alignas(pal_param_payload) uint8_t buf[sizeof(pal_param_payload) + sizeof(uint16_t)] = {};
+-                    pal_param_payload *pl = reinterpret_cast<pal_param_payload *>(buf);
+-                    uint16_t gain = ResourceManager::getMediaVolBoostLvl(
+-                            ResourceManager::mediaVolBoostKey(mStreamAttr->type));
+-                    pl->payload_size = sizeof(uint16_t);
+-                    memcpy(pl->payload, &gain, sizeof(uint16_t));
+-                    session->setParameters(this, TAG_MEDIA_VOLUME_BOOST,
+-                                           PAL_PARAM_ID_CAMERA_VOLUME, pl);
++                    const int key = ResourceManager::mediaVolBoostKey(mStreamAttr->type);
++                    pianoSpeakerPreset(session, this, key,
++                                       ResourceManager::getMediaVolBoostLvl(key));
+                     break;
+                 }
+             }
+@@ -1353,13 +1349,11 @@ int32_t  StreamPCM::setParameters(uint32_t param_id, void *payload)
+             break;
+         }
+         case PAL_PARAM_ID_MEDIA_VOLUME_BOOST:
+-        {
+-            status = session->setParameters(this, TAG_MEDIA_VOLUME_BOOST,
+-                                            PAL_PARAM_ID_CAMERA_VOLUME, payload);
++            status = pianoSpeakerUpdate(session, this,
++                    ResourceManager::mediaVolBoostKey(mStreamAttr->type), payload);
+             if (status)
+-                PAL_ERR(LOG_TAG, "setParam for media volume boost failed with %d", status);
++                PAL_ERR(LOG_TAG, "Speaker preset failed with %d", status);
+             break;
+-        }
+         case PAL_PARAM_ID_SLOW_TALK:
+         {
+             bool slow_talk = false;
