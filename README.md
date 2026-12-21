@@ -13,6 +13,7 @@
 | Audio init | Stock audio init scripts |
 | PAL | Xiaomi additions for the FourSemi speakers, sound leak protection |
 | Display | Xiaomi panel sizes in tenths of a millimetre (tiny camera UI) |
+| Setup wizard | Rotates on tablets |
 | Face unlock | Enrollment rotates, preview keeps its aspect ratio |
 | `launcher/` | `NexusLauncherPiano` with `vendor/gms` |
 
