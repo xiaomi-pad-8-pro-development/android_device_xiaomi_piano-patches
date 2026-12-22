@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alif <alifdaniel.personalspace@gmail.com>
+Date: Tue, 22 Dec 2026 11:45:00 +0800
+Subject: [PATCH] AudioService: Drop the speaker boost when media leaves the speaker
+
+The boost only went off at the next volume change. Plugging in headphones
+left it on, so the speaker came back at 200% when they were unplugged.
+Check the media route on each routing update while the boost is on.
+
+Signed-off-by: Alif <alifdaniel.personalspace@gmail.com>
+---
+
+diff --git a/services/core/java/com/android/server/audio/AudioService.java b/services/core/java/com/android/server/audio/AudioService.java
+index d80d1aa..69b8326 100644
+--- a/services/core/java/com/android/server/audio/AudioService.java
++++ b/services/core/java/com/android/server/audio/AudioService.java
+@@ -2220,6 +2220,7 @@ public class AudioService extends IAudioService.Stub
+         if (mHasSpatializerEffect) {
+             mSpatializerHelper.onRoutingUpdated();
+         }
++        dropSpeakerSuperVolumeIfRoutedAway();
+         checkMuteAwaitConnection();
+         if (DEBUG_VOL) {
+             Log.d(TAG, "Clear volume cache after routing update");
+@@ -6445,6 +6446,20 @@ public class AudioService extends IAudioService.Stub
+         return false;
+     }
+ 
++    /** Turns the boost off once media no longer plays on the speaker. */
++    private void dropSpeakerSuperVolumeIfRoutedAway() {
++        if (!mSpeakerSuperVolumeOn) {
++            return;
++        }
++        for (AudioDeviceAttributes device : getDeviceSetForStream(AudioSystem.STREAM_MUSIC)) {
++            if (device.getInternalType() == AudioSystem.DEVICE_OUT_SPEAKER) {
++                return;
++            }
++        }
++        setSpeakerSuperVolume(false,
++                getVssForStreamOrDefault(AudioSystem.STREAM_MUSIC).getMaxIndex());
++    }
++
+     private void setSpeakerSuperVolume(boolean enable, int maxIndex) {
+         synchronized (mSpeakerSuperVolumeLock) {
+             setSpeakerSuperVolumeLocked(enable, maxIndex);
+-- 
+2.43.0
