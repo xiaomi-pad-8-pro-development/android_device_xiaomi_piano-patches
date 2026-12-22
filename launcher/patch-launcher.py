@@ -121,6 +121,14 @@ def build(work):
     os.replace(tmp, OUT_APK)
 
 
+def ship_stock():
+    # A stamp left from an earlier patched APK would stop the next run from
+    # patching this copy.
+    if os.path.exists(STAMP):
+        os.remove(STAMP)
+    shutil.copyfile(STOCK, OUT_APK)
+
+
 def main():
     if not os.path.exists(STOCK):
         return 0
@@ -128,7 +136,7 @@ def main():
         # First build of a clean tree: d8 is built with the host tools.
         log("d8 not built yet, shipping stock launcher until first build completes")
         os.makedirs(OUT_DIR, exist_ok=True)
-        shutil.copyfile(STOCK, OUT_APK)
+        ship_stock()
         return 0
     os.makedirs(OUT_DIR, exist_ok=True)
     key = digest(STOCK, JAVA, os.path.abspath(__file__))
@@ -144,7 +152,7 @@ def main():
         patched = True
     except Exception as e:  # keep the build working with the stock launcher
         log("patch failed (%s), shipping the stock launcher" % e)
-        shutil.copyfile(STOCK, OUT_APK)
+        ship_stock()
     finally:
         shutil.rmtree(work, ignore_errors=True)
     if patched:
