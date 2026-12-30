@@ -45,7 +45,7 @@ index a589970..671eeda 100644
                      colors = colors,
                      isEnabled = !sliderStateModel.isDisabled,
                      isVertical = isVolumeDialogVertical,
-@@ -458,7 +461,19 @@ fun VolumePanelSlider(
+@@ -458,7 +461,20 @@ fun VolumePanelSlider(
                          .fillMaxWidth()
                          .fillMaxHeight(fraction)
                          .background(Color(0xF7FFFFFF))
@@ -63,6 +63,7 @@ index a589970..671eeda 100644
 +                                Modifier
 +                            }
 +                        )
++                )
                  val covered =
                      dimensionResource(R.dimen.volume_panel_cos_slider_height) * fraction > 32.dp
                  Icon(
