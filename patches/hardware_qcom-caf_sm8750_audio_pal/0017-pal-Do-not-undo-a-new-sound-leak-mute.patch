@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alif <alifdaniel.personalspace@gmail.com>
+Date: Wed, 30 Dec 2026 21:30:00 +0800
+Subject: [PATCH] pal: Do not undo a new sound leak mute
+
+The unmute timer took a stream off its list before it got the stream
+lock. A Bluetooth disconnect in between muted the stream again, and the
+timer then unmuted it at once, so the speaker played for a moment. Check
+the list and unmute under the same lock.
+
+Signed-off-by: Alif <alifdaniel.personalspace@gmail.com>
+---
+
+diff --git a/resource_manager/src/ResourceManager.cpp b/resource_manager/src/ResourceManager.cpp
+index eaba8d7..9e8260b 100644
+--- a/resource_manager/src/ResourceManager.cpp
++++ b/resource_manager/src/ResourceManager.cpp
+@@ -8639,37 +8639,34 @@ void ResourceManager::leakProtectionMute(const std::vector<Stream *> &streams)
+     gLeakThreadRunning = true;
+     std::thread([this]() {
+         for (;;) {
+-            std::vector<Stream *> due;
+             auto next = std::chrono::steady_clock::time_point::max();
++            // A route switch mutes with mActiveStreamMutex held. Hold it here
++            // from the check to the unmute, so a new mute is never undone.
++            mActiveStreamMutex.lock();
+             {
+                 std::lock_guard<std::mutex> lock(gLeakMutex);
+                 auto now = std::chrono::steady_clock::now();
+                 for (auto it = gLeakUnmuteAt.begin(); it != gLeakUnmuteAt.end();) {
+-                    if (it->second <= now) {
+-                        due.push_back(it->first);
+-                        it = gLeakUnmuteAt.erase(it);
+-                    } else {
++                    if (it->second > now) {
+                         next = std::min(next, it->second);
+                         ++it;
++                        continue;
+                     }
+-                }
+-                if (due.empty() && next == std::chrono::steady_clock::time_point::max()) {
+-                    gLeakThreadRunning = false;
+-                    return;
+-                }
+-            }
+-            if (!due.empty()) {
+-                mActiveStreamMutex.lock();
+-                for (Stream *s : due) {
+-                    if (isStreamActive(s, mActiveStreams)) {
+-                        PAL_INFO(LOG_TAG, "sound leak protection: unmute stream %pK", s);
+-                        s->mute(false);
++                    if (isStreamActive(it->first, mActiveStreams)) {
++                        PAL_INFO(LOG_TAG, "sound leak protection: unmute stream %pK", it->first);
++                        it->first->mute(false);
+                     }
++                    it = gLeakUnmuteAt.erase(it);
+                 }
+-                mActiveStreamMutex.unlock();
++                if (gLeakUnmuteAt.empty())
++                    gLeakThreadRunning = false;
+             }
+-            if (next != std::chrono::steady_clock::time_point::max())
+-                std::this_thread::sleep_until(next);
++            mActiveStreamMutex.unlock();
++            if (next == std::chrono::steady_clock::time_point::max())
++                return;
++            // A later switch may add a stream that is due before this one.
++            std::this_thread::sleep_until(std::min(next,
++                    std::chrono::steady_clock::now() + std::chrono::milliseconds(250)));
+         }
+     }).detach();
+ }
+-- 
+2.43.0

@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alif <alifdaniel.personalspace@gmail.com>
+Date: Wed, 30 Dec 2026 21:30:00 +0800
+Subject: [PATCH] pal: Keep retrying the speaker calibration
+
+Five failed battery queries stopped the worker for good, even while the
+factory speaker resistance had not reached the DSP yet. Count the two
+separately. When the calibration file is short, keep the values it does
+have instead of using the default for all four speakers.
+
+Signed-off-by: Alif <alifdaniel.personalspace@gmail.com>
+---
+
+diff --git a/device/inc/FourSemiMonitor.h b/device/inc/FourSemiMonitor.h
+index 49b7f36..7295a2b 100644
+--- a/device/inc/FourSemiMonitor.h
++++ b/device/inc/FourSemiMonitor.h
+@@ -67,6 +67,7 @@ private:
+     bool mDisabled = false;
+     bool mCalibrated = false;
+     int mQueryFailures = 0;
++    int mCalibrationFailures = 0;
+     BsgConfig mConfig = {};
+     int32_t mLastVoltage = 0;
+     int32_t mLastTemp = 0;
+diff --git a/device/src/FourSemiMonitor.cpp b/device/src/FourSemiMonitor.cpp
+index 3265060..4c2c431 100644
+--- a/device/src/FourSemiMonitor.cpp
++++ b/device/src/FourSemiMonitor.cpp
+@@ -43,6 +43,7 @@ constexpr int MIN_INTERVAL_MS = 1000;
+ constexpr int MAX_INTERVAL_MS = 10000;
+ constexpr int DEFAULT_INTERVAL_MS = 2000;
+ constexpr int MAX_QUERY_FAILURES = 5;
++constexpr int MAX_CALIBRATION_FAILURES = 30;
+ 
+ /* Factory speaker resistance in ohms, Q12, one LE32 per speaker. */
+ constexpr const char *CALIBRATION_FILE = "/mnt/vendor/persist/audio/fsalgo_rdc.bin";
+@@ -103,6 +104,7 @@ void FourSemiMonitor::start()
+     /* The graph is new, so the module lost its calibration. */
+     mCalibrated = false;
+     mQueryFailures = 0;
++    mCalibrationFailures = 0;
+     mConfig = {};
+     if (!mThread.joinable())
+         mThread = std::thread(&FourSemiMonitor::threadLoop, this);
+@@ -138,7 +140,10 @@ void FourSemiMonitor::threadLoop()
+     std::unique_lock<std::mutex> lock(mLock);
+     bool firstReport = true;
+     while (!mExit) {
+-        if (!mRunning || mDisabled) {
++        // Battery reporting may give up while the calibration still needs retries.
++        const bool calibrate = !mCalibrated &&
++                               mCalibrationFailures < MAX_CALIBRATION_FAILURES;
++        if (!mRunning || (mDisabled && !calibrate)) {
+             mCond.wait(lock);
+             continue;
+         }
+@@ -147,15 +152,18 @@ void FourSemiMonitor::threadLoop()
+         // during any of them, even if mRunning is true again on return.
+         const uint64_t generation = mGeneration;
+         auto stale = [&] { return mExit || !mRunning || mGeneration != generation; };
+-        if (!mCalibrated) {
++        if (calibrate) {
+             lock.unlock();
+             bool ok = sendCalibration();
+             lock.lock();
+             if (stale()) continue;
+             mCalibrated = ok;
++            if (!ok && ++mCalibrationFailures == MAX_CALIBRATION_FAILURES)
++                PAL_ERR(LOG_TAG, "Speaker calibration failed %d times, stopping",
++                        mCalibrationFailures);
+         }
+ 
+-        if (!mConfig.ven && !mConfig.ten) {
++        if (!mDisabled && !mConfig.ven && !mConfig.ten) {
+             BsgConfig config = {};
+             lock.unlock();
+             bool ok = queryConfig(config);
+@@ -199,8 +207,12 @@ bool FourSemiMonitor::sendCalibration()
+ 
+     file = fopen(CALIBRATION_FILE, "rb");
+     if (file) {
+-        if (fread(values, sizeof(values), 1, file) != 1)
+-            memset(values, 0, sizeof(values));
++        // A short file still has good values for the first speakers.
++        size_t count = fread(values, sizeof(values[0]), NUM_SPEAKERS, file);
++        if (count != NUM_SPEAKERS) {
++            PAL_ERR(LOG_TAG, "%s has %zu of %d values", CALIBRATION_FILE, count, NUM_SPEAKERS);
++            memset(values + count, 0, (NUM_SPEAKERS - count) * sizeof(values[0]));
++        }
+         fclose(file);
+     } else {
+         PAL_ERR(LOG_TAG, "Failed to open %s: %s", CALIBRATION_FILE, strerror(errno));
+-- 
+2.43.0
